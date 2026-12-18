@@ -958,7 +958,7 @@ final class AppState: ObservableObject {
         if quietSessions || firstLook {
             cfg = Self.withoutCapture(cfg, drawOnScreen: !quietSessions)
         }
-        let s = ClientSession(config: cfg, overlay: overlay)
+        let s = ClientSession(config: cfg, overlay: overlay, voice: mic as? any PCMSink)
         wire(s)
         status = .connecting
         session = s
@@ -1367,6 +1367,7 @@ final class AppState: ObservableObject {
         }
         if listening { stopListening() }
         mic.deviceID = chosenMicrophone
+        mic.enableVoiceProcessing = true
         beginAudioCapture(requiresLive: true)
         do { try mic.start() } catch {
             endAudioCapture()
@@ -1444,6 +1445,7 @@ final class AppState: ObservableObject {
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
         mic.deviceID = chosenMicrophone
+        mic.enableVoiceProcessing = false
         session?.beginTalk()
         beginAudioCapture(requiresLive: false)
         do {

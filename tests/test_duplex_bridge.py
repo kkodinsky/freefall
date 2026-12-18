@@ -12,7 +12,12 @@ from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.live import interactions as ia
 from freefall.live.agent import DUPLEX_PROMPT_ADDENDUM, LiveAgent
-from freefall.live.duplex_bridge import classify_utterance, is_conversational_only, model_claimed_action
+from freefall.live.duplex_bridge import (
+    classify_utterance,
+    is_conversational_only,
+    is_echo_of_agent,
+    model_claimed_action,
+)
 
 KEY = "synthetic-gemini-key-123"
 
@@ -742,5 +747,65 @@ def test_session_stop_clears_current_even_if_cancelled_mid_stop():
         assert t.id in s.stopped
         release.set()
         await asyncio.gather(s.job, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_is_echo_of_agent_matches_bleed_and_preserves_stop_or_real_commands():
+    agent_said = "Sure, opening Calculator for you now."
+    assert is_echo_of_agent("opening calculator for you now", agent_said) is True
+    assert is_echo_of_agent("opening the calculator for you right now", agent_said) is True
+    assert is_echo_of_agent("Open Safari instead", agent_said) is False
+    assert is_echo_of_agent("Stop", "Please tell me to stop when ready.") is False
+    assert is_echo_of_agent("", agent_said) is False
+
+
+def test_duplex_drops_self_echo_transcript_during_agent_playback():
+    async def run():
+        agent, s, sock, started, _, _ = _agent(instant_delay=0.02, plan_delay=0.02)
+        await agent.start()
+        try:
+            import base64
+
+            # Simulate 2 seconds of spoken agent audio + agent transcript
+            pcm_2s = base64.b64encode(b"\x01\x00" * 48000).decode()
+            _push(
+                sock,
+                {"event_type": "output.audio.start"},
+                {"event_type": "output.audio.append", "data": pcm_2s},
+                {"event_type": "output.transcript.start", "transcript_id": "m1", "source": "model"},
+                {"event_type": "output.transcript.delta", "transcript_id": "m1", "text": "Opening Calculator for you now."},
+                {"event_type": "output.transcript.stop", "transcript_id": "m1"},
+            )
+            await asyncio.sleep(0.02)
+            # Mic picks up the agent's speaker output (including VAD barge-in before final text)
+            _push(
+                sock,
+                {"event_type": "output.transcript.start", "transcript_id": "u_echo", "source": "user"},
+                {"event_type": "output.transcript.delta", "transcript_id": "u_echo", "text": "opening calculator for you now"},
+                {"event_type": "output.transcript.stop", "transcript_id": "u_echo"},
+            )
+            await asyncio.sleep(0.05)
+            assert started == []
+            s.start.assert_not_awaited()
+            assert any("dropped_echo" in e for e in agent.trace)
+            user_finals = [
+                call.kwargs
+                for call in s.emit.await_args_list
+                if call.args == ("live.transcript",) and call.kwargs.get("role") == "user" and call.kwargs.get("final")
+            ]
+            assert user_finals == []
+
+            # Spoken "stop" during playback is NEVER suppressed
+            _push(
+                sock,
+                {"event_type": "output.transcript.start", "transcript_id": "u_stop", "source": "user"},
+                {"event_type": "output.transcript.delta", "transcript_id": "u_stop", "text": "stop"},
+                {"event_type": "output.transcript.stop", "transcript_id": "u_stop"},
+            )
+            await asyncio.sleep(0.03)
+            s.stop.assert_awaited_once()
+        finally:
+            await agent.close()
 
     asyncio.run(run())

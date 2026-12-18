@@ -174,7 +174,7 @@ public final class ClientSession {
     /// held, or Live on). The app owns the microphone, so it answers; nil
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
-    lazy var voice = VoicePlayer()
+    let voice: any PCMSink
     var lastState: ClientState?
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
@@ -206,8 +206,9 @@ public final class ClientSession {
         return (win, owner.map { SecureFields.rects(pid: $0) } ?? [])
     }
 
-    public init(config: SessionConfig, overlay: OverlayController? = nil) {
+    public init(config: SessionConfig, overlay: OverlayController? = nil, voice: (any PCMSink)? = nil) {
         self.config = config
+        self.voice = voice ?? VoicePlayer()
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay

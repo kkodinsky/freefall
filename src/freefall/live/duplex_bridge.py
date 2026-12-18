@@ -10,6 +10,7 @@ greetings, backchannels, and Q&A voice-only.
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from typing import Literal
 
 from .. import instant
@@ -280,5 +281,25 @@ def model_claimed_action(agent_text: str) -> bool:
     for m in _MODEL_CLAIM.finditer(agent_text):
         prefix = agent_text[max(0, m.start() - 32) : m.start()]
         if not _NEGATED_OR_ADVICE_PREFIX.search(prefix):
+            return True
+    return False
+
+
+def is_echo_of_agent(user_text: str, recent_agent_text: str) -> bool:
+    """True when `user_text` matches recent agent speech (speaker-to-mic bleed)."""
+    cleaned = clean_transcript(user_text)
+    if not cleaned or is_stop(cleaned):
+        return False
+    u_norm = _norm_clause(cleaned)
+    a_norm = _norm_clause(recent_agent_text)
+    if not u_norm or not a_norm:
+        return False
+    u_words = u_norm.split()
+    a_words = a_norm.split()
+    if len(u_words) >= 2 and u_norm in a_norm:
+        return True
+    if len(u_words) >= 3:
+        matched = sum(b.size for b in SequenceMatcher(None, u_words, a_words).get_matching_blocks())
+        if matched / len(u_words) >= 0.65:
             return True
     return False

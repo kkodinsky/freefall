@@ -32,7 +32,7 @@ from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
-from .duplex_bridge import classify_utterance, is_conversational_only, model_claimed_action
+from .duplex_bridge import classify_utterance, is_conversational_only, is_echo_of_agent, model_claimed_action
 from .resolve import Found, Resolver
 
 _DUPLEX_ACTING_TOOLS = frozenset({"act", "draw", "task"})
@@ -323,6 +323,8 @@ class LiveAgent:
         # cancel no tool calls: the agent does both when the user talks.
         self.duplex = getattr(backend, "full_duplex", False) is True
         self.playing_until = NOT_PLAYING  # session clock: estimated end of the voice sent
+        self._echo_window_until: float = NOT_PLAYING
+        self._recent_agent_speech: list[tuple[float, str]] = []
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
@@ -358,6 +360,8 @@ class LiveAgent:
     async def close(self) -> None:
         self.closed = True
         self._pending_action_seq = None
+        self._echo_window_until = NOT_PLAYING
+        self._recent_agent_speech.clear()
         self._speech_ended.set()
         self._cancel_pending_fallback()
         self.cancel_tools()
@@ -545,6 +549,12 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            if self.duplex and ev.final and not is_stop(ev.text):
+                now = s.clock.now()
+                if now <= self._echo_window_until + 1.5 and is_echo_of_agent(ev.text, self._recent_agent_text(now)):
+                    self.trace.append({"t": round(now, 3), "dropped_echo": ev.text[:160]})
+                    self.user_text = ""
+                    return
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
@@ -557,12 +567,17 @@ class LiveAgent:
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
+            now = s.clock.now()
+            self._recent_agent_speech.append((now, ev.text))
+            self._prune_recent_agent_speech(now)
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
             if self.speak and not self.heard_stop:
                 now = s.clock.now()
-                self.playing_until = max(now, self.playing_until) + len(ev.audio) / 2 / OUT_RATE
+                dur = len(ev.audio) / 2 / OUT_RATE
+                self.playing_until = max(now, self.playing_until) + dur
+                self._echo_window_until = max(now, self._echo_window_until) + dur
                 await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
@@ -605,6 +620,8 @@ class LiveAgent:
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+            if self._recent_agent_speech:
+                self._recent_agent_speech.append((s.clock.now(), " "))
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
@@ -639,10 +656,21 @@ class LiveAgent:
         self._only_chatter_since_fallback = False
         self.heard_stop = True
         self.playing_until = NOT_PLAYING
+        self._echo_window_until = NOT_PLAYING
+        self._recent_agent_speech.clear()
         self.agent_text = ""
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
+
+    def _prune_recent_agent_speech(self, now: float) -> None:
+        cutoff = now - 8.0
+        if self._recent_agent_speech and self._recent_agent_speech[0][0] < cutoff:
+            self._recent_agent_speech = [(t, c) for t, c in self._recent_agent_speech if t >= cutoff]
+
+    def _recent_agent_text(self, now: float) -> str:
+        self._prune_recent_agent_speech(now)
+        return "".join(chunk for _, chunk in self._recent_agent_speech)
 
     def _cancel_pending_fallback(self) -> None:
         if self._fallback_task is not None and not self._fallback_task.done() and not self._fallback_committed:

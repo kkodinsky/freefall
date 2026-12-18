@@ -45,6 +45,22 @@ struct BuddyGlyph: View {
     }
 }
 
+/// The Skydive pointer: a sleek sculpted AI arrow with hotspot tip at (3, 3).
+public struct SkydiveCursorShape: Shape {
+    public init() {}
+    public func path(in rect: CGRect) -> Path {
+        let k = rect.width / 28
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * k, y: rect.minY + y * k) }
+        var path = Path()
+        path.move(to: p(3, 3))
+        path.addLine(to: p(8.5, 23.5))
+        path.addLine(to: p(13.2, 16.5))
+        path.addLine(to: p(22.5, 13.5))
+        path.closeSubpath()
+        return path
+    }
+}
+
 /// The companion body with its state effects. 28 x 28, tip at (3, 3).
 public struct BuddyView: View {
     public let state: BuddyState
@@ -52,26 +68,115 @@ public struct BuddyView: View {
     public var time: Double = 0
     public var breath: Double = 0
     public var burst: Double? = nil  // seconds since a done burst started
+    public var style: Theme.Buddy.Style = Theme.Buddy.style
+    public var clickAge: Double? = nil
 
-    public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil) {
+    public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil,
+                style: Theme.Buddy.Style = Theme.Buddy.style, clickAge: Double? = nil)
+    {
         self.state = state
         self.micLevel = micLevel
         self.time = time
         self.breath = breath
         self.burst = burst
+        self.style = style
+        self.clickAge = clickAge
     }
 
     var glow: (Color, CGFloat, CGFloat) {
+        let base = style == .skydive ? Theme.Palette.skydive : Theme.Palette.canopy
         switch state {
         case .waiting, .paused: return (Theme.Palette.hold.opacity(0.45), 7, 4)
         case .error: return (Theme.Palette.cutaway.opacity(0.4), 6, 4)
-        case .working: return (Theme.Palette.canopy.opacity(0.55), 10, 6)
-        default: return (Theme.Palette.canopy.opacity(0.40), 6, 4)
+        case .done: return (Theme.Palette.landed.opacity(0.45), 8, 4)
+        case .working: return (base.opacity(0.55), 10, 5)
+        default: return (base.opacity(0.42), 6, 3)
         }
     }
 
     public var body: some View {
         let reduce = Theme.Motion.reduce
+        if style == .skydive {
+            skydiveBody(reduce: reduce)
+        } else {
+            dropBody(reduce: reduce)
+        }
+    }
+
+    @ViewBuilder
+    func skydiveBody(reduce: Bool) -> some View {
+        let tapScale: Double = {
+            guard !reduce, let age = clickAge, age >= 0, age < 0.11 else { return 1 }
+            return 1.0 - 0.14 * sin(.pi * age / 0.11)
+        }()
+        ZStack {
+            if state == .listening {
+                let lv = micLevel
+                Circle().stroke(Theme.Palette.skydive, lineWidth: 1.5)
+                    .frame(width: 20, height: 20)
+                    .scaleEffect(reduce ? 1.25 : 0.95 + lv * 0.85)
+                    .opacity(reduce ? 0.25 + lv * 0.45 : 0.55)
+                    .position(x: 13, y: 14)
+                if !reduce {
+                    Circle().stroke(Theme.Palette.skydiveHi, lineWidth: 1.1)
+                        .frame(width: 20, height: 20)
+                        .scaleEffect(1.25 + lv * 1.15)
+                        .opacity(0.24)
+                        .position(x: 13, y: 14)
+                }
+            }
+            if let b = burst, b < 0.6 {
+                Circle().stroke(Theme.Palette.landed, lineWidth: 1.8)
+                    .frame(width: 20, height: 20)
+                    .scaleEffect(0.6 + 1.5 * (b / 0.6))
+                    .opacity(0.5 * (1 - b / 0.6))
+                    .position(x: 13, y: 14)
+            }
+            SkydiveCursorShape()
+                .fill(Theme.Gradient.skydiveBody(for: state))
+            if state == .thinking {
+                ShimmerBand(time: time).frame(width: 28, height: 28).clipped().mask(SkydiveCursorShape())
+            }
+            if Theme.Accessibility.increaseContrast {
+                SkydiveCursorShape().stroke(Theme.Palette.ink.opacity(0.65),
+                                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+            }
+            SkydiveCursorShape().stroke(.white.opacity(0.96),
+                                        style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+            skydiveBadge
+        }
+        .frame(width: 28, height: 28)
+        .compositingGroup()
+        .shadow(color: glow.0, radius: glow.1, y: glow.2)
+        .scaleEffect(tapScale, anchor: UnitPoint(x: 3 / 28, y: 3 / 28))
+        .scaleEffect(1 + 0.025 * breath, anchor: UnitPoint(x: 13 / 28, y: 14 / 28))
+        .offset(y: -1.0 * breath)
+        .animation(.easeInOut(duration: Theme.Duration.fast), value: state)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    var skydiveBadge: some View {
+        Group {
+            switch state {
+            case .paused, .waiting:
+                Circle().fill(Theme.Palette.hold).frame(width: 8, height: 8)
+                    .overlay(Circle().stroke(.white, lineWidth: 1))
+            case .error:
+                Circle().fill(Theme.Palette.cutaway).frame(width: 9, height: 9)
+                    .overlay(Text("!").font(.system(size: 6.5, weight: .heavy)).foregroundStyle(.white))
+            case .done:
+                Circle().fill(Theme.Palette.landed).frame(width: 9, height: 9)
+                    .overlay(Image(systemName: "checkmark").font(.system(size: 5.5, weight: .heavy)).foregroundStyle(.white))
+            default:
+                EmptyView()
+            }
+        }
+        .position(x: 20, y: 20)
+        .transition(.scale.combined(with: .opacity))
+    }
+
+    func dropBody(reduce: Bool) -> some View {
         ZStack {
             if state == .listening {
                 let lv = micLevel
@@ -143,18 +248,22 @@ public struct LabelPill: View {
     public let state: BuddyState
     public let text: String
     public var time: Double = 0
+    public var style: Theme.Buddy.Style = Theme.Buddy.style
     public var onStop: () -> Void
 
-    public init(state: BuddyState, text: String, time: Double = 0, onStop: @escaping () -> Void) {
+    public init(state: BuddyState, text: String, time: Double = 0,
+                style: Theme.Buddy.Style = Theme.Buddy.style, onStop: @escaping () -> Void)
+    {
         self.state = state
         self.text = text
         self.time = time
+        self.style = style
         self.onStop = onStop
     }
 
     public var body: some View {
         HStack(spacing: 7) {
-            Circle().fill(state.dot).frame(width: 6, height: 6)
+            Circle().fill(state.dot(for: style)).frame(width: 6, height: 6)
                 .opacity(state == .listening ? 0.55 + 0.45 * cos(2 * .pi * time / 1.2) : 1)
             labelText
             Button(action: onStop) {
@@ -199,16 +308,19 @@ public struct ConfirmPill: View {
     public let remaining: Double
     public let total: Double
     public var hovering = false
+    public var style: Theme.Buddy.Style = Theme.Buddy.style
     public var onApprove: (BuddyModel.ConfirmSource) -> Void
     public var onCancel: () -> Void
 
     public init(summary: String, remaining: Double, total: Double, hovering: Bool = false,
+                style: Theme.Buddy.Style = Theme.Buddy.style,
                 onApprove: @escaping (BuddyModel.ConfirmSource) -> Void, onCancel: @escaping () -> Void)
     {
         self.summary = summary
         self.remaining = remaining
         self.total = total
         self.hovering = hovering
+        self.style = style
         self.onApprove = onApprove
         self.onCancel = onCancel
     }
@@ -233,7 +345,7 @@ public struct ConfirmPill: View {
             // No Return shortcut: a Return still on its way from the agent's
             // own typed line must never approve. Esc still cancels.
             Button("Now") { onApprove(Self.buttonSource()) }
-                .buttonStyle(PillTextButton(color: Theme.Palette.canopy, filled: false))
+                .buttonStyle(PillTextButton(color: Theme.Palette.accent(for: style), filled: false))
         }
         .padding(.leading, 6)
         .padding(.trailing, 6)
@@ -294,6 +406,7 @@ public struct SpeechBubble: View {
     public let bubble: BuddyModel.Bubble
     public let time: Double
     public let tailOnLeft: Bool
+    public var style: Theme.Buddy.Style = Theme.Buddy.style
 
     public var body: some View {
         let shown = String(bubble.text.prefix(bubble.visible(at: time)))
@@ -302,7 +415,7 @@ public struct SpeechBubble: View {
                 .font(Theme.Typography.bubble)
                 .foregroundStyle(bubble.style == .transcript ? Theme.Palette.ink2 : Theme.Palette.ink)
             if bubble.style == .transcript {
-                Rectangle().fill(Theme.Palette.canopy).frame(width: 1.5, height: 15)
+                Rectangle().fill(Theme.Palette.accent(for: style)).frame(width: 1.5, height: 15)
                     .opacity(time.truncatingRemainder(dividingBy: 1) < 0.5 ? 1 : 0)
             }
         }

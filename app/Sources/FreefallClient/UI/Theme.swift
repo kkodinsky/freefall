@@ -17,6 +17,12 @@ public enum Theme {
         public static let canopyHi = dynamic(0xFF8F61, 0xFF9C73)
         public static let canopyDeep = dynamic(0xE34A1C, 0xF0582B)
         public static let canopySoft = dynamic(0xFF6233, 0xFF7246, la: 0.12, da: 0.16)
+        public static let skydive = dynamic(0x2563EB, 0x4C8DFF)
+        public static let skydiveHi = dynamic(0x60A5FA, 0x82B7FF)
+        public static let skydiveDeep = dynamic(0x1D4ED8, 0x2F6FE8)
+        public static let skydiveGlow = dynamic(0x3B82F6, 0x60A5FA, la: 0.45, da: 0.55)
+        public static func accent(for style: Theme.Buddy.Style) -> Color { style == .skydive ? skydive : canopy }
+        public static var accent: Color { accent(for: Theme.Buddy.style) }
         public static let sky = dynamic(0x5E9BFF, 0x7EAFFF)
         public static let hold = dynamic(0xF2A600, 0xFFBB2E)
         public static let holdDeep = dynamic(0xD48A00, 0xE8A010)
@@ -43,6 +49,17 @@ public enum Theme {
         }
         public static func body(for s: BuddyState) -> LinearGradient {
             LinearGradient(colors: colors(for: s), startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+        public static func skydiveColors(for s: BuddyState) -> [Color] {
+            switch s {
+            case .waiting, .paused: return [Palette.hold.opacity(0.85), Palette.hold, Palette.holdDeep]
+            case .error: return [Palette.cutaway.opacity(0.85), Palette.cutaway, Palette.cutaway]
+            case .done: return [Palette.landed.opacity(0.9), Palette.landed, Palette.landed]
+            default: return [Palette.skydiveHi, Palette.skydive, Palette.skydiveDeep]
+            }
+        }
+        public static func skydiveBody(for s: BuddyState) -> LinearGradient {
+            LinearGradient(colors: skydiveColors(for: s), startPoint: .topLeading, endPoint: .bottomTrailing)
         }
         /// Altitude: high (cool) to horizon (warm), for onboarding art.
         public static let altitude = LinearGradient(
@@ -95,7 +112,17 @@ public enum Theme {
         public static let tipToCenter = CGSize(width: 13, height: 13)
         public static let restOffset = CGSize(width: 24, height: 20)
         public static let breathPeriod: Double = 3.6
-        public static func flightDuration(_ d: CGFloat) -> Double { min(max(Double(d) / 900, 0.55), 1.2) / speed.factor }
+        public enum Style: String, CaseIterable, Sendable {
+            case skydive, drop
+        }
+        nonisolated(unsafe) public static var style: Style = .drop
+
+        public static func flightDuration(_ d: CGFloat, style: Style = Theme.Buddy.style) -> Double {
+            switch style {
+            case .skydive: return min(max(Double(d) / 2400, 0.16), 0.36) / speed.factor
+            case .drop: return min(max(Double(d) / 900, 0.55), 1.2) / speed.factor
+            }
+        }
 
         /// How fast the companion glides to a target (Settings > Drawings).
         public enum Speed: String, CaseIterable, Sendable {
@@ -103,10 +130,16 @@ public enum Theme {
             public var factor: Double { self == .slow ? 0.65 : self == .fast ? 1.6 : 1 }
         }
         nonisolated(unsafe) public static var speed: Speed = .normal
-        public static func arcLift(_ d: CGFloat) -> CGFloat { min(d * 0.22, 110) }
+        public static func arcLift(_ d: CGFloat, style: Style = Theme.Buddy.style) -> CGFloat {
+            switch style {
+            case .skydive: return min(d * 0.06, 26)
+            case .drop: return min(d * 0.22, 110)
+            }
+        }
         public static let trailSamples = 12
         public static let trailStep: Double = 0.022
         public static let maxTilt: Double = 40
+        public static func maxTilt(for style: Style = Theme.Buddy.style) -> Double { style == .skydive ? 12 : maxTilt }
         public static let pillGap: CGFloat = 22
     }
 
@@ -144,14 +177,16 @@ public enum BuddyState: String, CaseIterable, Sendable {
         }
     }
 
-    public var dot: Color {
+    public func dot(for style: Theme.Buddy.Style) -> Color {
         switch self {
         case .waiting, .paused: return Theme.Palette.hold
         case .error: return Theme.Palette.cutaway
         case .done: return Theme.Palette.landed
-        default: return Theme.Palette.canopy
+        default: return Theme.Palette.accent(for: style)
         }
     }
+
+    public var dot: Color { dot(for: Theme.Buddy.style) }
 }
 
 extension NSColor {

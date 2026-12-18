@@ -59,6 +59,7 @@ struct PillFrameKey: PreferenceKey {
 /// Everything drawn on one screen: ink, trail, ripple, buddy, bubble, pill.
 struct OverlayRootView: View {
     @ObservedObject var model: BuddyModel
+    let displayID: CGDirectDisplayID
     /// Quartz origin of this screen (global points, top-left).
     let origin: CGPoint
     let size: CGSize
@@ -70,22 +71,31 @@ struct OverlayRootView: View {
         let tip = local(pose.tip)
         let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width, y: tip.y + Theme.Buddy.tipToCenter.height)
         let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -60, dy: -60).contains(tip)
+        let ownsPill = (model.pillOwnerDisplayID ?? displayID) == displayID
+        let showPill = model.hasVisiblePill
+        let accent = Theme.Palette.accent(for: model.style)
         ZStack(alignment: .topLeading) {
             Color.clear
+            if model.isLive && model.style == .skydive {
+                Rectangle()
+                    .strokeBorder(Theme.Palette.skydive.opacity(0.45), lineWidth: 2)
+                    .shadow(color: Theme.Palette.skydiveGlow, radius: 6)
+                    .allowsHitTesting(false)
+            }
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
             if !pose.trail.isEmpty && !Theme.Motion.reduce {
                 Canvas { ctx, _ in
                     for d in pose.trail {
                         let p = local(d.point)
                         ctx.fill(Path(ellipseIn: CGRect(x: p.x - d.size / 2, y: p.y - d.size / 2, width: d.size, height: d.size)),
-                                 with: .color(Theme.Palette.canopy.opacity(d.alpha)))
+                                 with: .color(accent.opacity(d.alpha)))
                     }
                 }
                 .allowsHitTesting(false)
             }
             if let r = model.ripple {
                 let k = max(0, (pose.time - r.time) / 0.6)
-                Circle().stroke(Theme.Palette.canopy, lineWidth: 2)
+                Circle().stroke(accent, lineWidth: 2)
                     .frame(width: 26, height: 26)
                     .scaleEffect(0.4 + 1.2 * k)
                     .opacity(max(0, 0.7 * (1 - k)))
@@ -94,34 +104,40 @@ struct OverlayRootView: View {
             }
             if model.visible && onThisScreen {
                 BuddyView(state: model.state, micLevel: model.micLevel, time: pose.time, breath: pose.breath,
-                          burst: model.burstStart.map { pose.time - $0 })
+                          burst: model.burstStart.map { pose.time - $0 }, style: model.style,
+                          clickAge: model.ripple.map { pose.time - $0.time })
                     .scaleEffect(pose.scale, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
                     .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
                     .position(x: tip.x - 3 + 14 + pose.shake, y: tip.y - 3 + 14)
+                    .opacity(model.shouldShowCursor ? 1 : 0)
+                    .animation(Theme.Motion.snappy, value: model.shouldShowCursor)
                     .allowsHitTesting(false)
-                if let b = model.bubble {
+                if let b = model.bubble, !model.skydiveBarVisible || b.style == .say {
                     let flip = center.x + 24 + 240 > size.width
                     let w: CGFloat = 264, h: CGFloat = 140
                     // Tail tip sits 16 pt from the body centre (bubble edge 24 pt).
                     let x = flip ? center.x - 16 - w / 2 : center.x + 16 + w / 2
-                    SpeechBubble(bubble: b, time: pose.time, tailOnLeft: !flip)
+                    SpeechBubble(bubble: b, time: pose.time, tailOnLeft: !flip, style: model.style)
                         .frame(width: w, height: h, alignment: flip ? .trailing : .leading)
                         .position(x: x, y: center.y)
                         .allowsHitTesting(false)
                 }
+            }
+            if showPill && ownsPill {
                 // Pill: centred on the body centre, its centre 22 pt + half height below it.
                 PillContent(model: model, time: pose.time)
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
-                    })
                     .frame(width: 600, height: 60)
                     .position(x: center.x, y: center.y + Theme.Buddy.pillGap + 15)
             }
         }
         .coordinateSpace(name: "overlay")
         .frame(width: size.width, height: size.height)
+        .onChange(of: showPill) { _, show in
+            if !show && ownsPill { model.pillRect = nil }
+        }
         .onPreferenceChange(PillFrameKey.self) { r in
-            model.pillRect = r.isNull ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
+            guard ownsPill else { return }
+            model.pillRect = (r.isNull || r.isEmpty) ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
         }
         .accessibilityHidden(model.confirm == nil)
     }
@@ -203,14 +219,23 @@ struct InkLayer: View {
 struct PillContent: View {
     @ObservedObject var model: BuddyModel
     let time: Double
+    private var pillGeometry: some View {
+        GeometryReader { g in
+            Color.clear.preference(key: PillFrameKey.self, value: g.frame(in: .named("overlay")))
+        }
+    }
     var body: some View {
         Group {
             if let c = model.confirm {
                 ConfirmPill(summary: c.summary, remaining: c.remaining(at: time), total: c.total, hovering: c.hoverStart != nil,
+                            style: model.style,
                             onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
+                    .background(pillGeometry)
                     .onHover { model.hoverConfirm($0) }
-            } else if model.state != .idle && !model.labelText.isEmpty {
-                LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
+            } else if model.visible && (!model.skydiveBarVisible || model.state == .error)
+                        && model.state != .idle && !model.labelText.isEmpty {
+                LabelPill(state: model.state, text: model.labelText, time: time, style: model.style, onStop: { model.onStop?() })
+                    .background(pillGeometry)
             }
         }
         .animation(Theme.Motion.snappy, value: model.state)
@@ -276,21 +301,51 @@ public final class OverlayController {
         panels = NSScreen.screens.map { screen in
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
             let p = OverlayPanel(screen: screen, displayID: id)
+            p.sharingType = visibleToCapture ? .readOnly : .none
             let b = CGDisplayBounds(id)
-            let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size))
+            let host = NSHostingView(rootView: OverlayRootView(model: model, displayID: id, origin: b.origin, size: b.size))
             p.contentView = host
             p.orderFrontRegardless()
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: p.ignoresMouseEvents)
             return p
+        }
+        updatePillOwner()
+    }
+
+    private func updatePillOwner() {
+        guard !panels.isEmpty else {
+            if model.pillOwnerDisplayID != nil { model.pillOwnerDisplayID = nil }
+            return
+        }
+        let tip = model.pose.tip
+        let owner: CGDirectDisplayID?
+        if panels.count == 1 {
+            owner = panels[0].displayID
+        } else if let hit = panels.first(where: { CGDisplayBounds($0.displayID).contains(tip) }) {
+            owner = hit.displayID
+        } else {
+            owner = panels.min(by: { a, b in
+                let ra = CGDisplayBounds(a.displayID), rb = CGDisplayBounds(b.displayID)
+                let da = hypot(min(max(tip.x, ra.minX), ra.maxX) - tip.x, min(max(tip.y, ra.minY), ra.maxY) - tip.y)
+                let db = hypot(min(max(tip.x, rb.minX), rb.maxX) - tip.x, min(max(tip.y, rb.minY), rb.maxY) - tip.y)
+                return da < db
+            })?.displayID
+        }
+        if model.pillOwnerDisplayID != owner {
+            model.pillOwnerDisplayID = owner
         }
     }
 
     func step() {
         let pointer = Displays.pointer
         model.advance(pointer: pointer)
+        updatePillOwner()
+        if !model.hasVisiblePill && model.pillRect != nil {
+            model.pillRect = nil
+        }
         drawing.step(pointer: pointer, now: model.pose.time)
         // Clicks pass through except over a pill.
-        let pill = model.pillRect?.insetBy(dx: -2, dy: -2)
+        let pill = model.hasVisiblePill ? model.pillRect?.insetBy(dx: -2, dy: -2) : nil
         // The pill takes clicks once the pointer reaches it, so drive mode
         // treats it as a window on top even while the panel lets clicks through.
         OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])

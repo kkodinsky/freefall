@@ -86,6 +86,13 @@ struct SettingsView: View {
                 }
                 Toggle("Show the buddy", isOn: $state.showBuddy)
                 Toggle("Follow my cursor when idle", isOn: $state.followCursor)
+                Picker("Cursor style", selection: $state.cursorStyle) {
+                    Text("Skydive").tag(Theme.Buddy.Style.skydive)
+                    Text("Classic Drop").tag(Theme.Buddy.Style.drop)
+                }
+                .pickerStyle(.segmented)
+                Toggle("Hide cursor when idle", isOn: $state.hideCursorWhenIdle)
+                Toggle("Show Skydive control bar", isOn: $state.showSkydiveBar)
             }
             Section(header: FormHeader("Drawing on screen")) {
                 Toggle(isOn: $state.drawingOn) {
@@ -354,6 +361,19 @@ struct SettingsView: View {
 
     var voice: some View {
         Form {
+            Section(header: FormHeader("Live mode")) {
+                Picker("Live model", selection: Binding(get: { state.liveProvider }, set: { state.setLiveProvider($0) })) {
+                    ForEach(LiveProviders.options) { opt in
+                        Text(opt.name).tag(opt.id)
+                    }
+                    if !LiveProviders.options.contains(where: { $0.id == state.liveProvider }) {
+                        Text(state.liveProvider).tag(state.liveProvider)
+                    }
+                }
+                if let note = LiveProviders.options.first(where: { $0.id == state.liveProvider })?.note {
+                    Text(note).font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
             Section(header: FormHeader("Voice")) {
                 Picker("Microphone", selection: Binding(get: { state.companion.microphoneUID ?? "" },
                                                         set: { state.companion.microphoneUID = $0.isEmpty ? nil : $0 })) {

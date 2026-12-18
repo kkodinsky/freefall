@@ -1685,11 +1685,11 @@ class Session:
                 # hold that send for tens of seconds: stop waits for it only briefly.
                 waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
             await asyncio.gather(*waits)
+        finally:
             if self.current:
                 self.stopped.add(self.current)
                 self.tasks.done(self.current)
                 self.current = None
-        finally:
             # Never leave the session busy for good, even when the caller is
             # cancelled while waiting.
             self.stopping = False

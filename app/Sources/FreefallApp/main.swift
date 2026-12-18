@@ -29,6 +29,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// The command box as a floating window, when the menu-bar icon cannot hold the popover.
     var commandPanel: NSPanel?
     private var indicatorObserver: AnyCancellable?
+    private var skydiveBar: SkydiveBarController?
+    private var skydiveBarObserver: AnyCancellable?
+    private var skydiveBarPinned = false
+    private var skydiveBarDismissed = false
+    private var skydiveBarWasActive = false
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "Check for Updates…" or turns on the daily check.
     var updates: UpdateController?
@@ -89,7 +94,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
+        state.overlay.model.hideWhenIdle = state.hideCursorWhenIdle
         state.overlay.show()
+        if !state.quietSessions {
+            let bar = SkydiveBarController(state: state)
+            bar.onDismiss = { [weak self] in
+                guard let self else { return }
+                self.skydiveBarPinned = false
+                self.skydiveBarDismissed = true
+                self.refreshSkydiveBar()
+            }
+            bar.onVisibilityChanged = { [weak self] shown in
+                self?.state.overlay.model.skydiveBarVisible = shown
+            }
+            bar.onTypingEnded = { [weak self] in
+                self?.refreshSkydiveBar()
+            }
+            skydiveBar = bar
+            skydiveBarObserver = state.$live
+                .combineLatest(state.$listening, state.$label, state.$showSkydiveBar)
+                .combineLatest(state.$letModelSeeFreefall)
+                .sink { [weak self] _ in
+                    DispatchQueue.main.async { self?.refreshSkydiveBar() }
+                }
+        }
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
             .sink { [weak self] _ in
@@ -385,11 +413,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: ",")
         settings.target = self
         m.addItem(settings)
+        let barItem = NSMenuItem(title: "Show Control Bar", action: #selector(showControlBar), keyEquivalent: "")
+        barItem.target = self
+        m.addItem(barItem)
         m.addItem(withTitle: "Quit Freefall", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return m
     }
 
     @objc func openSettingsWindow() { show("settings") }
+
+    @objc func showControlBar() {
+        skydiveBarDismissed = false
+        skydiveBarPinned = true
+        if !state.showSkydiveBar { state.showSkydiveBar = true }
+        refreshSkydiveBar()
+    }
+
+    func refreshSkydiveBar() {
+        guard let bar = skydiveBar, !state.quietSessions else { return }
+        bar.syncCaptureVisibility()
+        guard state.showSkydiveBar else {
+            skydiveBarPinned = false
+            skydiveBarDismissed = false
+            skydiveBarWasActive = false
+            bar.setVisible(false)
+            return
+        }
+        let active = state.live
+            || state.listening
+            || state.label == .thinking
+            || state.label == .working
+            || state.label == .waiting
+        if active && !skydiveBarWasActive {
+            skydiveBarDismissed = false
+        }
+        skydiveBarWasActive = active
+        let shouldShow = !skydiveBarDismissed && (active || skydiveBarPinned || bar.isTyping)
+        bar.setVisible(shouldShow)
+    }
 
     /// The app menu's update item follows the update phase (title, progress, enabled).
     func refreshUpdateItem() {

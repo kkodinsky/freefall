@@ -98,9 +98,34 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    @Published public var style: Theme.Buddy.Style = .drop
+    @Published public var hideWhenIdle = false
+    @Published public var isLive = false
+    @Published public var skydiveBarVisible = false
+    @Published public var pillOwnerDisplayID: CGDirectDisplayID?
     @Published public private(set) var burstStart: Double?
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
+    }
+
+    public var hasVisiblePill: Bool {
+        if confirm != nil { return true }
+        guard visible, state != .idle, !labelText.isEmpty else { return false }
+        return !skydiveBarVisible || state == .error
+    }
+
+    public var shouldShowCursor: Bool {
+        guard visible else { return false }
+        guard hideWhenIdle else { return true }
+        let t = pose.time
+        return isLive
+            || state != .idle
+            || flight != nil
+            || confirm != nil
+            || bubble != nil
+            || tracePath != nil
+            || (holdUntil.map { t < $0 } ?? false)
+            || (postActHoldUntil.map { t < $0 } ?? false)
     }
 
     public var followPointer = true
@@ -142,6 +167,7 @@ public final class BuddyModel: ObservableObject {
         }
         errorStart = s == .error ? Self.now : nil
         if s == .done { burstStart = Self.now }
+        if s == .paused { postActHoldUntil = nil }
         stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
         if s != .waiting, let c = confirm {
             // Never drop a pending confirmation silently: the brain is blocked
@@ -231,12 +257,15 @@ public final class BuddyModel: ObservableObject {
     public func clearInk() {
         if !ink.isEmpty { ink.removeAll() }
         holdUntil = nil
+        postActHoldUntil = nil
         tracePath = nil
     }
 
     /// While set and in the future, the companion stays where it landed
     /// instead of following the pointer (a Guide point).
     public private(set) var holdUntil: Double?
+    /// Brief hold after a click flight so consecutive actions glide between targets.
+    public private(set) var postActHoldUntil: Double?
 
     /// Guide: fly to a target and stay there for `hold` seconds. The user's
     /// real pointer never moves: only the overlay does.
@@ -267,6 +296,7 @@ public final class BuddyModel: ObservableObject {
         guard previewing else { return }
         previewing = false
         holdUntil = nil
+        postActHoldUntil = nil
         let home = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
         var p = pose
         p.trail = []
@@ -276,7 +306,7 @@ public final class BuddyModel: ObservableObject {
             p.tip = home
             flight = nil
         } else {
-            flight = Flight.plan(from: p.tip, to: home, at: Self.now)
+            flight = Flight.plan(from: p.tip, to: home, at: Self.now, style: style)
         }
         pose = p
         flightRipples = false
@@ -286,6 +316,7 @@ public final class BuddyModel: ObservableObject {
     public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
         let t = Self.now
         holdUntil = nil
+        postActHoldUntil = nil
         previewing = false
         flightRipples = true
         if Theme.Motion.reduce {
@@ -294,7 +325,7 @@ public final class BuddyModel: ObservableObject {
             if let then { landing.append((t + 0.15, then)) }
             return
         }
-        flight = Flight.plan(from: pose.tip, to: target, at: t)
+        flight = Flight.plan(from: pose.tip, to: target, at: t, style: style)
         if let then, let f = flight { landing.append((f.startTime + f.duration + 0.05, then)) }
     }
 
@@ -354,9 +385,13 @@ public final class BuddyModel: ObservableObject {
                 p.trail = []
                 p.tilt = 0
                 p.scale = 1
-                if flightRipples { clickRipple(at: f.end) }
+                if flightRipples {
+                    clickRipple(at: f.end)
+                    postActHoldUntil = t + 2.2
+                }
             }
-        } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
+        } else if followPointer && state != .working && state != .waiting
+                    && !(holdUntil.map { t < $0 } ?? false) && !(postActHoldUntil.map { t < $0 } ?? false) {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
@@ -389,6 +424,7 @@ public final class BuddyModel: ObservableObject {
         if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
+        if let h = postActHoldUntil, t >= h { postActHoldUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
         pose = p

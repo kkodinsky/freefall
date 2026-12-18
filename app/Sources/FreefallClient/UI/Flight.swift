@@ -10,21 +10,44 @@ public struct Flight: Equatable, Sendable {
     public var end: CGPoint
     public var duration: Double
     public var startTime: Double
+    public var style: Theme.Buddy.Style
 
-    public static func plan(from s: CGPoint, to t: CGPoint, at time: Double) -> Flight {
+    public init(start: CGPoint, control: CGPoint, end: CGPoint, duration: Double, startTime: Double,
+                style: Theme.Buddy.Style = .drop)
+    {
+        self.start = start
+        self.control = control
+        self.end = end
+        self.duration = duration
+        self.startTime = startTime
+        self.style = style
+    }
+
+    public static func plan(from s: CGPoint, to t: CGPoint, at time: Double,
+                            style: Theme.Buddy.Style = Theme.Buddy.style) -> Flight
+    {
         let dx = t.x - s.x, dy = t.y - s.y
         let d = max(0.001, hypot(dx, dy))
         let mid = CGPoint(x: (s.x + t.x) / 2, y: (s.y + t.y) / 2)
         // The two unit normals of S->T; pick the one pointing up the screen (negative Y).
         var n = CGPoint(x: -dy / d, y: dx / d)
         if n.y > 0 || (n.y == 0 && n.x > 0) { n = CGPoint(x: -n.x, y: -n.y) }
-        let lift = Theme.Buddy.arcLift(d)
+        let lift = Theme.Buddy.arcLift(d, style: style)
         let c = CGPoint(x: mid.x + n.x * lift, y: mid.y + n.y * lift)
-        return Flight(start: s, control: c, end: t, duration: Theme.Buddy.flightDuration(d), startTime: time)
+        return Flight(start: s, control: c, end: t,
+                      duration: Theme.Buddy.flightDuration(d, style: style), startTime: time, style: style)
     }
 
     public static func easeInOutCubic(_ u: Double) -> Double {
         u < 0.5 ? 4 * u * u * u : 1 - pow(-2 * u + 2, 3) / 2
+    }
+
+    public static func easeSkydive(_ u: Double) -> Double {
+        0.65 * (1 - pow(1 - u, 3)) + 0.35 * easeInOutCubic(u)
+    }
+
+    func eased(_ u: Double) -> Double {
+        style == .skydive ? Self.easeSkydive(u) : Self.easeInOutCubic(u)
     }
 
     /// Linear progress 0...1 at `time`.
@@ -41,30 +64,35 @@ public struct Flight: Equatable, Sendable {
                 y: 2 * (1 - e) * (control.y - start.y) + 2 * e * (end.y - control.y))
     }
 
-    /// Position, tilt (degrees) and scale of the Drop at `time`.
+    /// Position, tilt (degrees) and scale of the cursor at `time`.
     public func pose(at time: Double) -> (point: CGPoint, tilt: Double, scale: Double) {
         let u = progress(at: time)
-        let e = Self.easeInOutCubic(u)
+        let e = eased(u)
         let tan = tangent(e)
-        // Rotate toward travel; the Drop's tip points up-left (-135 deg) at rest.
+        // Rotate toward travel; the tip points up-left (-135 deg) at rest.
         var angle = atan2(tan.y, tan.x) * 180 / .pi + 135
         while angle > 180 { angle -= 360 }
         while angle < -180 { angle += 360 }
         let w = sin(.pi * u)
-        let tilt = max(-Theme.Buddy.maxTilt, min(Theme.Buddy.maxTilt, angle * w))
-        return (point(e), tilt, 1 + 0.12 * w)
+        let maxTilt = Theme.Buddy.maxTilt(for: style)
+        let tilt = max(-maxTilt, min(maxTilt, angle * w))
+        let scaleBump = style == .skydive ? 0.04 : 0.12
+        return (point(e), tilt, 1 + scaleBump * w)
     }
 
-    /// Trail samples behind the Drop: (point, diameter, opacity), newest first.
+    /// Trail samples behind the cursor: (point, diameter, opacity), newest first.
     public func trail(at time: Double) -> [(CGPoint, CGFloat, Double)] {
         guard !finished(at: time) else { return [] }
         var out: [(CGPoint, CGFloat, Double)] = []
-        let n = Theme.Buddy.trailSamples
+        let n = style == .skydive ? 8 : Theme.Buddy.trailSamples
+        let step = style == .skydive ? 0.012 : Theme.Buddy.trailStep
+        let maxDiameter: CGFloat = style == .skydive ? 4.5 : 7.0
+        let maxAlpha: Double = style == .skydive ? 0.32 : 0.45
         for i in 1...n {
-            let t = time - Double(i) * Theme.Buddy.trailStep
+            let t = time - Double(i) * step
             guard t > startTime else { break }
             let k = Double(i - 1) / Double(n - 1)
-            out.append((point(Self.easeInOutCubic(progress(at: t))), CGFloat(7 - 6 * k), 0.45 * (1 - k)))
+            out.append((point(eased(progress(at: t))), maxDiameter - (maxDiameter - 1) * CGFloat(k), maxAlpha * (1 - k)))
         }
         return out
     }

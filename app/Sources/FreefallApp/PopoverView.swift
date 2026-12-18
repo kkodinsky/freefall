@@ -87,7 +87,7 @@ struct PopoverView: View {
         case .unreachable: return ("Not reachable", P.cutaway)
         case .connected:
             let s = state.menuBarActivity.displayLabel
-            return s == .idle ? ("Ready", P.landed) : (s.word, s.dot)
+            return s == .idle ? ("Ready", P.landed) : (s.word, s.dot(for: state.cursorStyle))
         }
     }
 

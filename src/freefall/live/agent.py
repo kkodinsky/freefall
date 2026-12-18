@@ -19,6 +19,7 @@ import json
 import re
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -26,12 +27,15 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from .. import draw
-from ..audio.utterance import is_stop
+from ..audio.utterance import clean_transcript, is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
+from .duplex_bridge import classify_utterance, is_conversational_only, model_claimed_action
 from .resolve import Found, Resolver
+
+_DUPLEX_ACTING_TOOLS = frozenset({"act", "draw", "task"})
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -53,6 +57,13 @@ Tools:
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+
+DUPLEX_PROMPT_ADDENDUM = (
+    "\n\nFull-duplex voice rules:\n"
+    '- Keep spoken replies brief (2-5 words, e.g. "On it." or "Opening Calculator.").\n'
+    "- Never claim an action is finished before a tool result or a newer screen frame confirms it.\n"
+    "- Always use tools (act, draw, task) for actions; never narrate actions without calling them."
+)
 
 ACT_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
@@ -264,6 +275,9 @@ class LiveAgent:
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
         speak: bool = False,
+        duplex_instant_delay_s: float = 0.35,
+        duplex_plan_delay_s: float = 1.0,
+        duplex_join_window_s: float = 2.0,
     ):
         self.s = session
         self.backend = backend
@@ -313,10 +327,27 @@ class LiveAgent:
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
+        self.duplex_instant_delay_s = duplex_instant_delay_s
+        self.duplex_plan_delay_s = duplex_plan_delay_s
+        self.duplex_join_window_s = duplex_join_window_s
+        self._utterance_seq: int = 0
+        self._utterance_acted_seq: int = -1
+        self._fallback_task: asyncio.Task | None = None
+        self._fallback_committed: bool = False
+        self._fallback_seq: int = -1
+        self._last_fallback_t: float = -1e9
+        self._only_chatter_since_fallback: bool = False
+        self._pending_action_seq: int | None = None
+        self._user_speaking: bool = False
+        self._speech_ended: asyncio.Event = asyncio.Event()
+        self._speech_ended.set()
+        self._speech_start_t: float | None = None
+        self._last_final_utterance: tuple[int, str, float] | None = None
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        prompt = LIVE_PROMPT + DUPLEX_PROMPT_ADDENDUM if self.duplex else LIVE_PROMPT
+        await self.backend.connect(prompt, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -326,6 +357,9 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
+        self._pending_action_seq = None
+        self._speech_ended.set()
+        self._cancel_pending_fallback()
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
@@ -370,7 +404,14 @@ class LiveAgent:
         if self.last_act_t is not None and now - self.last_act_t < self.burst_s:
             burst = getattr(self.backend, "burst_fps", self.backend.max_fps)
             return min(fast, 1.0 / max(0.05, burst))
-        busy = now - self.last_voice_t < 1.0 or now - self.last_tool_t < self.busy_hold_s or bool(self.tasks)
+        job = getattr(self.s, "job", None)
+        job_running = job is not None and callable(getattr(job, "done", None)) and not job.done()
+        busy = (
+            now - self.last_voice_t < 1.0
+            or now - self.last_tool_t < self.busy_hold_s
+            or bool(self.tasks)
+            or job_running
+        )
         return fast if busy else max(fast, self.idle_gap_s)
 
     def frame_held(self, f: Frame) -> bool:
@@ -462,6 +503,24 @@ class LiveAgent:
                 self.trace.append({"t": round(s.clock.now(), 3), "refused_after_stop": ev.name})
                 await self._reply(ev, {"ok": False, "error": HEARD_STOP})
                 return
+            if self.duplex and ev.name in _DUPLEX_ACTING_TOOLS:
+                now = s.clock.now()
+                late_same_turn = self._fallback_seq == self._utterance_seq
+                late_after_chatter = (
+                    self._fallback_seq >= 0
+                    and self._only_chatter_since_fallback
+                    and (now - self._last_fallback_t) <= 5.0
+                    and not self._user_speaking
+                    and self._pending_action_seq is None
+                )
+                self._utterance_acted_seq = self._utterance_seq
+                self._cancel_pending_fallback()
+                if late_same_turn or late_after_chatter:
+                    self.trace.append({"t": round(now, 3), "deduped_late_tool": ev.name})
+                    await self._reply(ev, {"ok": True, "note": "already handled by planner"})
+                    return
+                self._last_fallback_t = -1e9
+                self._only_chatter_since_fallback = False
             t = asyncio.create_task(self._tool(ev))
             self.tasks.add(t)
             if ev.call_id:
@@ -489,8 +548,12 @@ class LiveAgent:
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
-                await self._spoken_stop()
+            if ev.final and self.duplex:
+                if is_stop(ev.text):
+                    self._cancel_pending_fallback()
+                    await self._spoken_stop()
+                else:
+                    self._handle_duplex_final_transcript(ev.text)
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -504,6 +567,13 @@ class LiveAgent:
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
+            if self.duplex:
+                self._user_speaking = bool(ev.active)
+                if ev.active:
+                    self._speech_ended.clear()
+                    self._speech_start_t = s.clock.now()
+                else:
+                    self._speech_ended.set()
             if ev.active:
                 self.user_text = ""
                 if self.duplex:
@@ -517,6 +587,21 @@ class LiveAgent:
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":
+            if (
+                self.duplex
+                and not self.heard_stop
+                and self._last_final_utterance is not None
+                and (self._fallback_task is None or self._fallback_task.done())
+            ):
+                seq, utterance, _ = self._last_final_utterance
+                if (
+                    seq == self._utterance_seq
+                    and self._utterance_acted_seq != seq
+                    and self._fallback_seq != seq
+                    and not is_conversational_only(utterance)
+                    and model_claimed_action(self.agent_text)
+                ):
+                    self._schedule_duplex_fallback(seq, utterance, 0.0)
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
@@ -549,12 +634,156 @@ class LiveAgent:
         stop like Esc twice (tools, a delegated job), drop the agent's queued
         voice, and refuse its tool calls until the user speaks again."""
         s = self.s
+        self._cancel_pending_fallback()
+        self._last_final_utterance = None
+        self._only_chatter_since_fallback = False
         self.heard_stop = True
         self.playing_until = NOT_PLAYING
         self.agent_text = ""
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
+
+    def _cancel_pending_fallback(self) -> None:
+        if self._fallback_task is not None and not self._fallback_task.done() and not self._fallback_committed:
+            self._fallback_task.cancel()
+        if not self._fallback_committed:
+            self._fallback_task = None
+        self._pending_action_seq = None
+
+    def _handle_duplex_final_transcript(self, raw_text: str) -> None:
+        now = self.s.clock.now()
+        cleaned = clean_transcript(raw_text)
+        if not cleaned or is_conversational_only(cleaned):
+            return
+        utterance = cleaned
+        if (
+            self._fallback_task is not None
+            and not self._fallback_task.done()
+            and not self._fallback_committed
+            and self._last_final_utterance is not None
+        ):
+            prev_seq, prev_text, prev_t = self._last_final_utterance
+            gap_start = self._speech_start_t if (self._speech_start_t is not None and self._speech_start_t >= prev_t) else now
+            if (
+                prev_seq == self._utterance_seq
+                and self._utterance_acted_seq != prev_seq
+                and self._fallback_seq != prev_seq
+                and (gap_start - prev_t) <= self.duplex_join_window_s
+            ):
+                utterance = f"{prev_text} {cleaned}"
+            self._cancel_pending_fallback()
+        self._utterance_seq += 1
+        seq = self._utterance_seq
+        self._last_final_utterance = (seq, utterance, now)
+        self._only_chatter_since_fallback = False
+        self._last_fallback_t = -1e9
+        state = getattr(self.s, "state", None)
+        front = state.get("frontmost_app") if isinstance(state, dict) else None
+        app = getattr(self.s, "target_app", None) or (front if isinstance(front, str) else None)
+        route = classify_utterance(
+            utterance,
+            app=app,
+            platform=getattr(self.s, "platform", None),
+            last_scroll=getattr(self.s, "last_scroll", None),
+            now=now,
+        )
+        if route is None:
+            self._pending_action_seq = None
+            return
+        self._pending_action_seq = seq
+        delay = self.duplex_instant_delay_s if route == "instant" else self.duplex_plan_delay_s
+        self._schedule_duplex_fallback(seq, utterance, delay)
+
+    def _schedule_duplex_fallback(self, seq: int, utterance: str, delay: float) -> None:
+        self._cancel_pending_fallback()
+        self._fallback_committed = False
+        self._pending_action_seq = seq
+        task = asyncio.create_task(self._run_duplex_fallback(seq, utterance, delay))
+        self._fallback_task = task
+        self.tasks.add(task)
+
+        def _cleanup(t: asyncio.Task) -> None:
+            self.tasks.discard(t)
+            if self._fallback_task is t:
+                self._fallback_task = None
+                self._fallback_committed = False
+            if self._pending_action_seq == seq:
+                self._pending_action_seq = None
+
+        task.add_done_callback(_cleanup)
+
+    def _duplex_fallback_aborted(self, seq: int) -> bool:
+        return (
+            self.closed
+            or self.heard_stop
+            or self._utterance_seq != seq
+            or self._utterance_acted_seq == seq
+            or self._fallback_seq == seq
+            or bool(getattr(self.s, "acting", False))
+            or bool(getattr(self.s, "stopping", False))
+        )
+
+    async def _restore_duplex_ui(self) -> None:
+        if self.closed or getattr(self.s, "acting", False):
+            return
+        label_fn = getattr(self.s, "label", None)
+        if callable(label_fn):
+            with suppress(Exception):
+                await label_fn("Listening")
+        pub_fn = getattr(self.s, "publish_tasks", None)
+        if callable(pub_fn):
+            with suppress(Exception):
+                await pub_fn()
+
+    async def _run_duplex_fallback(self, seq: int, utterance: str, delay: float) -> None:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        if self._user_speaking:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._speech_ended.wait(), timeout=max(self.duplex_join_window_s, 10.0))
+            await asyncio.sleep(0)
+        if self._duplex_fallback_aborted(seq):
+            if self._pending_action_seq == seq:
+                self._pending_action_seq = None
+            return
+        stopped_existing = False
+        job = getattr(self.s, "job", None)
+        if job is not None and callable(getattr(job, "done", None)) and not job.done():
+            stop_fn = getattr(self.s, "stop", None)
+            if stop_fn is not None:
+                try:
+                    await stop_fn(notify=False)
+                except TypeError:
+                    await stop_fn()
+                stopped_existing = True
+            post_job = getattr(self.s, "job", None)
+            job_still_running = (
+                post_job is not None and callable(getattr(post_job, "done", None)) and not post_job.done()
+            )
+            if self._duplex_fallback_aborted(seq) or job_still_running:
+                if self._pending_action_seq == seq:
+                    self._pending_action_seq = None
+                if stopped_existing:
+                    await self._restore_duplex_ui()
+                return
+        try:
+            await self.s.start(utterance, user=False)
+        except Exception as exc:
+            if self._pending_action_seq == seq:
+                self._pending_action_seq = None
+            self.metrics.errors.append(f"duplex fallback: {exc}"[:200])
+            if stopped_existing:
+                await self._restore_duplex_ui()
+            return
+        now = self.s.clock.now()
+        self._fallback_committed = True
+        self._fallback_seq = seq
+        self._last_fallback_t = now
+        self._only_chatter_since_fallback = True
+        if self._pending_action_seq == seq:
+            self._pending_action_seq = None
+        self.trace.append({"t": round(now, 3), "duplex_fallback": utterance[:200]})
 
     # ------------------------------------------------------------------- tools
     async def _tool(self, ev: LiveEvent) -> None:

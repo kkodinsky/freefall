@@ -191,7 +191,13 @@ final class AppState: ObservableObject {
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
-    @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
+    @Published var letModelSeeFreefall: Bool {
+        didSet {
+            defaults.set(letModelSeeFreefall, forKey: "seeFreefall")
+            overlay.setVisibleToCapture(letModelSeeFreefall)
+            captureChanged(oldValue != letModelSeeFreefall)
+        }
+    }
     /// Drawings (Settings > General): the model may draw on screen, sees its
     /// own drawings in the frames (on by default, so it can check them), and
     /// the companion glides at this speed.
@@ -207,6 +213,15 @@ final class AppState: ObservableObject {
     }
     @Published var cursorSpeed: Theme.Buddy.Speed {
         didSet { defaults.set(cursorSpeed.rawValue, forKey: "cursorSpeed"); Theme.Buddy.speed = cursorSpeed }
+    }
+    @Published var cursorStyle: Theme.Buddy.Style {
+        didSet { defaults.set(cursorStyle.rawValue, forKey: "cursorStyle"); overlay.model.style = cursorStyle }
+    }
+    @Published var hideCursorWhenIdle: Bool {
+        didSet { defaults.set(hideCursorWhenIdle, forKey: "hideCursorWhenIdle"); overlay.model.hideWhenIdle = hideCursorWhenIdle }
+    }
+    @Published var showSkydiveBar: Bool {
+        didSet { defaults.set(showSkydiveBar, forKey: "showSkydiveBar") }
     }
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
@@ -337,6 +352,9 @@ final class AppState: ObservableObject {
     @Published var listening = false
     @Published var live = false
     @Published var liveDetail: String?
+    @Published var liveBannerText: String = ""
+    @Published var liveMicLevel: Double = 0
+    private var switchingLiveProvider = false
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
         didSet {
@@ -502,6 +520,9 @@ final class AppState: ObservableObject {
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
+        cursorStyle = Theme.Buddy.Style(rawValue: d.string(forKey: "cursorStyle") ?? "") ?? .skydive
+        hideCursorWhenIdle = d.object(forKey: "hideCursorWhenIdle") as? Bool ?? true
+        showSkydiveBar = d.object(forKey: "showSkydiveBar") as? Bool ?? true
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
@@ -531,6 +552,8 @@ final class AppState: ObservableObject {
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
+        overlay.model.style = cursorStyle
+        overlay.model.hideWhenIdle = hideCursorWhenIdle
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
     }
@@ -892,6 +915,8 @@ final class AppState: ObservableObject {
     func openSession(at url: URL) {
         session?.close()
         session = nil
+        liveBannerText = ""
+        overlay.model.isLive = false
         var cfg = SessionConfig()
         if let own = brain.ownerConnection(for: url) {
             // Only the brain this app started, at the address it bound.
@@ -994,13 +1019,34 @@ final class AppState: ObservableObject {
             let lost = self.status == .connected || self.reconnectAttempt > 0
             self.status = .unreachable(why)
             self.failPending(why)
+            self.switchingLiveProvider = false
+            self.liveMicLevel = 0
             if self.live { self.endLive(notify: false) }
             if lost { self.recover(after: why) }
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
+            if !l.on && self.switchingLiveProvider {
+                self.switchingLiveProvider = false
+                if let error = l.error, !error.isEmpty {
+                    self.liveDetail = error
+                    self.liveBannerText = ""
+                    if self.live { self.endLive(notify: false) }
+                }
+                return
+            }
+            if l.on { self.switchingLiveProvider = false }
             self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
-            if !l.on && self.live { self.endLive(notify: false) }
+            if !l.on {
+                self.liveBannerText = ""
+                if self.live { self.endLive(notify: false) }
+            }
+        }
+        s.events.liveTranscript = { [weak self, weak s] t in
+            guard let self, let s, self.session === s else { return }
+            let clean = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            self.liveBannerText = clean
         }
         s.events.say = { [weak self] text in
             self?.demoSaid = text
@@ -1201,6 +1247,9 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.audioGeneration == gen else { return }
                 self.overlay.model.setMicLevel(lv)
+                if abs(lv - self.liveMicLevel) > 0.025 || (lv == 0 && self.liveMicLevel != 0) {
+                    self.liveMicLevel = lv
+                }
             }
         }
         mic.onChunk = { [weak self] c in
@@ -1332,13 +1381,54 @@ final class AppState: ObservableObject {
 
     func endLive(notify: Bool) {
         guard live else { return }
+        switchingLiveProvider = false
         live = false
         liveDetail = nil
+        liveBannerText = ""
+        liveMicLevel = 0
         mic.stop()
         endAudioCapture()
         if notify { session?.stopLive() }
+        overlay.model.isLive = false
         overlay.model.setMicLevel(0)
         overlay.model.set(state: .idle)
+    }
+
+    func setLiveProvider(_ spec: String) {
+        let normalized = LiveProviders.forApp(spec)
+        guard normalized != liveProvider else { return }
+        let oldKeys = keyAccountsForBrain
+        liveProvider = normalized
+        if live {
+            guard consent.covers(recipients(includeLive: true)) else {
+                endLive(notify: true)
+                wantsLive = true
+                needsDisclosure = true
+                showDisclosure()
+                return
+            }
+            if keyAccountsForBrain != oldKeys {
+                brainSettingsChanged()
+            } else if let session, status == .connected {
+                switchingLiveProvider = true
+                liveDetail = "Switching"
+                session.stopLive()
+                session.startLive(provider: normalized)
+            } else {
+                connect()
+            }
+        } else if keyAccountsForBrain != oldKeys && brainIsRunning() {
+            brainSettingsChanged()
+        }
+    }
+
+    func cycleMode() {
+        let allowed: [InputMode] = driveConsent ? [.drive, .background, .guide] : [.background, .guide]
+        if let idx = allowed.firstIndex(of: mode) {
+            mode = allowed[(idx + 1) % allowed.count]
+        } else {
+            mode = allowed[0]
+        }
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
@@ -1371,6 +1461,7 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        liveMicLevel = 0
         session?.endAudio()
         overlay.model.set(state: .thinking)
     }

@@ -140,6 +140,41 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// Live backends the app may start. Untested ones (the Qwen Omni stub) and
 /// the offline fake stay reachable from `freefall-client` for development only.
 public enum LiveProviders {
+    public struct Option: Equatable, Sendable, Identifiable {
+        public let id: String
+        public let name: String
+        public let note: String
+
+        public init(id: String, name: String, note: String) {
+            self.id = id
+            self.name = name
+            self.note = note
+        }
+    }
+
+    public static let options: [Option] = [
+        .init(
+            id: "gemini-duplex:gemini-live-duplex-1",
+            name: "Gemini Live Duplex",
+            note: "Full-duplex voice (hears you while talking) + Hydrogen action bridge"
+        ),
+        .init(
+            id: "gemini-live:gemini-live-1",
+            name: "Gemini Live",
+            note: "Fast turn-taking voice with direct tool calls"
+        ),
+        .init(
+            id: "gemini-live:gemini-4-live",
+            name: "Gemini 4 Live",
+            note: "Gemini 4 Live model"
+        ),
+        .init(
+            id: "openai-realtime:gpt-realtime-2.1",
+            name: "OpenAI Realtime",
+            note: "OpenAI Realtime voice (needs OPENAI_API_KEY)"
+        ),
+    ]
+
     public static let appDefault = "gemini-live:gemini-live-1"
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
 

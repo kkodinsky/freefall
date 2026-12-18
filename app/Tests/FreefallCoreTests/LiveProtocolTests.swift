@@ -45,6 +45,8 @@ import Testing
     @Test func defaultIsGeminiLive1AndDuplexIsAChoice() {
         #expect(LiveProviders.appDefault == "gemini-live:gemini-live-1")
         #expect(LiveProviders.forApp("gemini-duplex:gemini-live-duplex-1") == "gemini-duplex:gemini-live-duplex-1")
+        #expect(LiveProviders.options.contains(where: { $0.id == "gemini-duplex:gemini-live-duplex-1" }))
+        #expect(LiveProviders.options.allSatisfy { LiveProviders.forApp($0.id) == $0.id })
         // The full-duplex model goes to Google like the other Gemini Live models.
         #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-duplex:gemini-live-duplex-1", openAIKey: false)
             == ["Anthropic", "Google"])
